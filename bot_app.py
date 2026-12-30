@@ -45,7 +45,7 @@ def init_db() -> None:
                 service_name TEXT NOT NULL,
                 duration_min INTEGER NOT NULL DEFAULT 30,
                 work_start TEXT NOT NULL DEFAULT '09:00',
-                work_end TEXT NOT NULL DEFAULT '19:00'
+                work_end TEXT NOT NULL DEFAULT '22:00'
             );
 
             CREATE TABLE IF NOT EXISTS bookings (
@@ -72,8 +72,18 @@ def init_db() -> None:
                 INSERT INTO providers (slug, name, service_name, duration_min, work_start, work_end)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (PROVIDER_SLUG, "Alisher Barber", "Soch olish", 30, "09:00", "19:00"),
+                (PROVIDER_SLUG, "Bekzodbek", "Soch olish", 30, "09:00", "22:00"),
             )
+
+        # Eski yozuvlarni ham Bekzodbek va 09:00-22:00 ga yangilash
+        conn.execute(
+            """
+            UPDATE providers
+            SET name = ?, work_start = ?, work_end = ?
+            WHERE slug IN (?, 'alisher-barber', 'Bekzodbek-barber')
+            """,
+            ("Bekzodbek", "09:00", "22:00", PROVIDER_SLUG),
+        )
 
 
 def tg_api(method: str, payload: dict) -> dict:
