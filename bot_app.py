@@ -11,7 +11,7 @@ DB_PATH = "booking.db"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9283460950:AAG3SZA9NdouploSMPHh5MMj62PGcFxSyLM")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "6254164431")
-PROVIDER_SLUG = "alisher-barber"
+PROVIDER_SLUG = "Bekzodbek-barber"
 
 USER_STATE: dict[str, dict] = {}
 app = FastAPI(title="Barber Bot Healthcheck")
