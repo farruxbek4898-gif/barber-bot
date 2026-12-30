@@ -10,13 +10,21 @@ from fastapi import FastAPI
 DB_PATH = "booking.db"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9283460950:AAG3SZA9NdouploSMPHh5MMj62PGcFxSyLM")
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "6254164431")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "6254164431,7363866811")
 PROVIDER_SLUG = "Bekzodbek-barber"
 PROVIDER_NAME = "Bekzodbek Barber"
 PROVIDER_PHONE = os.getenv("PROVIDER_PHONE", "+998940207676")
 
 USER_STATE: dict[str, dict] = {}
 app = FastAPI(title="Barber Bot Healthcheck")
+
+
+def get_admin_chat_ids() -> set[str]:
+    return {x.strip() for x in str(ADMIN_CHAT_ID).split(",") if x.strip()}
+
+
+def is_admin_chat(chat_id: str | int) -> bool:
+    return str(chat_id) in get_admin_chat_ids()
 
 
 @app.get("/")
@@ -191,7 +199,8 @@ def notify_admin_booking(booking_id: int, name: str, phone: str, b_date: str, ti
             {"text": "❌ Bekor qilish", "callback_data": f"cancel:{booking_id}"},
         ]]
     }
-    send_msg(ADMIN_CHAT_ID, text, markup)
+    for admin_id in get_admin_chat_ids():
+        send_msg(admin_id, text, markup)
 
 
 def send_client_bookings(chat_id: str) -> None:
@@ -284,7 +293,7 @@ def handle_message(msg: dict) -> None:
         return
     chat_id = str(msg["chat"]["id"])
     text = msg["text"].strip()
-    is_admin = chat_id == str(ADMIN_CHAT_ID)
+    is_admin = is_admin_chat(chat_id)
 
     with get_conn() as conn:
         provider = conn.execute("SELECT * FROM providers WHERE slug = ?", (PROVIDER_SLUG,)).fetchone()
@@ -448,7 +457,7 @@ def handle_callback(cb: dict) -> None:
         send_msg(chat_id, f"Tanlandi: <b>{state['date']}</b> soat <b>{chosen_slot}</b>.\n\n👤 Ismingizni kiriting:")
         return
 
-    if data.startswith(("confirm:", "cancel:")) and chat_id == str(ADMIN_CHAT_ID):
+    if data.startswith(("confirm:", "cancel:")) and is_admin_chat(chat_id):
         action, booking_id_str = data.split(":", 1)
         booking_id = int(booking_id_str)
         new_status = "confirmed" if action == "confirm" else "cancelled"
