@@ -12,6 +12,8 @@ DB_PATH = "booking.db"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9283460950:AAG3SZA9NdouploSMPHh5MMj62PGcFxSyLM")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "6254164431")
 PROVIDER_SLUG = "Bekzodbek-barber"
+PROVIDER_NAME = "Bekzodbek Barber"
+PROVIDER_PHONE = os.getenv("PROVIDER_PHONE", "+998940207676")
 
 USER_STATE: dict[str, dict] = {}
 app = FastAPI(title="Barber Bot Healthcheck")
@@ -42,6 +44,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slug TEXT UNIQUE NOT NULL,
                 name TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
                 service_name TEXT NOT NULL,
                 duration_min INTEGER NOT NULL DEFAULT 30,
                 work_start TEXT NOT NULL DEFAULT '09:00',
@@ -63,26 +66,30 @@ def init_db() -> None:
             );
             """
         )
+
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(providers);").fetchall()}
+        if "phone" not in cols:
+            conn.execute("ALTER TABLE providers ADD COLUMN phone TEXT NOT NULL DEFAULT '';")
+
         exists = conn.execute(
             "SELECT 1 FROM providers WHERE slug = ?", (PROVIDER_SLUG,)
         ).fetchone()
         if not exists:
             conn.execute(
                 """
-                INSERT INTO providers (slug, name, service_name, duration_min, work_start, work_end)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO providers (slug, name, phone, service_name, duration_min, work_start, work_end)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (PROVIDER_SLUG, "Bekzodbek", "Soch olish", 30, "09:00", "22:00"),
+                (PROVIDER_SLUG, PROVIDER_NAME, PROVIDER_PHONE, "Soch olish", 30, "09:00", "22:00"),
             )
 
-        # Eski yozuvlarni ham Bekzodbek va 09:00-22:00 ga yangilash
         conn.execute(
             """
             UPDATE providers
-            SET name = ?, work_start = ?, work_end = ?
+            SET name = ?, phone = ?, work_start = ?, work_end = ?
             WHERE slug IN (?, 'alisher-barber', 'Bekzodbek-barber')
             """,
-            ("Bekzodbek", "09:00", "22:00", PROVIDER_SLUG),
+            (PROVIDER_NAME, PROVIDER_PHONE, "09:00", "22:00", PROVIDER_SLUG),
         )
 
 
@@ -191,7 +198,8 @@ def send_client_bookings(chat_id: str) -> None:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT b.id, b.booking_date, b.start_time, b.end_time, b.status, p.name AS provider_name
+            SELECT b.id, b.booking_date, b.start_time, b.end_time, b.status,
+                   p.name AS provider_name, p.phone AS provider_phone
             FROM bookings b
             JOIN providers p ON p.id = b.provider_id
             WHERE b.client_chat_id = ?
@@ -208,8 +216,9 @@ def send_client_bookings(chat_id: str) -> None:
     st_map = {"pending": "⏳ Kutilmoqda", "confirmed": "✅ Tasdiqlangan", "cancelled": "❌ Bekor qilingan"}
     lines = ["📋 <b>Sizning oxirgi navbatlaringiz:</b>\n"]
     for r in rows:
+        phone_line = f"\n  📞 Usta tel: <code>{r['provider_phone']}</code>" if r["provider_phone"] else ""
         lines.append(
-            f"• <b>#{r['id']}</b> — {r['provider_name']}\n"
+            f"• <b>#{r['id']}</b> — {r['provider_name']}{phone_line}\n"
             f"  📅 {r['booking_date']} | ⏰ {r['start_time']}-{r['end_time']} | {st_map.get(r['status'], r['status'])}"
         )
     send_msg(chat_id, "\n".join(lines))
@@ -247,7 +256,8 @@ def check_reminders() -> None:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT b.id, b.client_name, b.client_chat_id, b.booking_date, b.start_time, p.name AS provider_name
+            SELECT b.id, b.client_name, b.client_chat_id, b.booking_date, b.start_time,
+                   p.name AS provider_name, p.phone AS provider_phone
             FROM bookings b
             JOIN providers p ON p.id = b.provider_id
             WHERE b.status IN ('confirmed', 'pending') AND b.reminded = 0 AND b.client_chat_id IS NOT NULL
@@ -258,12 +268,13 @@ def check_reminders() -> None:
             visit_dt = datetime.strptime(f"{r['booking_date']} {r['start_time']}", "%Y-%m-%d %H:%M")
             diff_min = (visit_dt - now).total_seconds() / 60
             if 0 < diff_min <= 60:
+                phone_part = f"\n📞 Tel: <code>{r['provider_phone']}</code>" if r["provider_phone"] else ""
                 send_msg(
                     r["client_chat_id"],
                     f"⏰ <b>Eslatma!</b>\n\n"
                     f"Hurmatli <b>{r['client_name']}</b>, <b>{r['provider_name']}</b> ga "
                     f"navbatingizga 1 soatdan kam vaqt qoldi!\n"
-                    f"📅 {r['booking_date']} soat <b>{r['start_time']}</b>",
+                    f"📅 {r['booking_date']} soat <b>{r['start_time']}</b>{phone_part}",
                 )
                 conn.execute("UPDATE bookings SET reminded = 1 WHERE id = ?", (r["id"],))
 
@@ -280,10 +291,11 @@ def handle_message(msg: dict) -> None:
 
     if text.startswith("/start") or text == "Bosh menyu":
         USER_STATE.pop(chat_id, None)
+        phone_line = f"\n📞 Tel: <code>{provider['phone']}</code>" if provider["phone"] else ""
         send_msg(
             chat_id,
             f"Assalomu alaykum! <b>{provider['name']}</b> ({provider['service_name']}, {provider['duration_min']} daq) "
-            f"rasmiy navbat botiga xush kelibsiz.\n\nQuyidagi tugma orqali o‘zingizga qulay vaqtni tanlang:",
+            f"rasmiy navbat botiga xush kelibsiz.{phone_line}\n\nQuyidagi tugma orqali o‘zingizga qulay vaqtni tanlang:",
             main_menu_keyboard(is_admin),
         )
         return
@@ -443,6 +455,7 @@ def handle_callback(cb: dict) -> None:
 
         with get_conn() as conn:
             row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+            provider_row = conn.execute("SELECT name, phone FROM providers WHERE slug = ?", (PROVIDER_SLUG,)).fetchone()
             conn.execute("UPDATE bookings SET status = ? WHERE id = ?", (new_status, booking_id))
 
         status_text = "✅ Tasdiqlandi" if action == "confirm" else "❌ Bekor qilindi"
@@ -458,10 +471,13 @@ def handle_callback(cb: dict) -> None:
         )
 
         if row and row["client_chat_id"]:
+            p_phone = provider_row["phone"] if provider_row and provider_row["phone"] else PROVIDER_PHONE
+            phone_line = f"\n📞 Usta tel: <code>{p_phone}</code>" if p_phone else ""
             if action == "confirm":
                 send_msg(
                     row["client_chat_id"],
                     f"🎉 <b>Navbatingiz tasdiqlandi!</b>\n\n"
+                    f"💈 Usta: <b>{PROVIDER_NAME}</b>{phone_line}\n"
                     f"📅 Sana: <b>{row['booking_date']}</b>\n"
                     f"⏰ Vaqt: <b>{row['start_time']}-{row['end_time']}</b>\n\nSizni kutib qolamiz!",
                 )
@@ -469,7 +485,7 @@ def handle_callback(cb: dict) -> None:
                 send_msg(
                     row["client_chat_id"],
                     f"😔 <b>Afsuski, navbatingiz bekor qilindi.</b>\n\n"
-                    f"📅 Sana: {row['booking_date']} ({row['start_time']}-{row['end_time']})\n"
+                    f"📅 Sana: {row['booking_date']} ({row['start_time']}-{row['end_time']}){phone_line}\n"
                     f"<b>✂️ Navbatga yozilish</b> tugmasi orqali boshqa vaqt tanlang.",
                 )
 
@@ -480,7 +496,6 @@ def polling_loop() -> None:
     scheduler.add_job(check_reminders, "interval", minutes=1)
     scheduler.start()
 
-    # Webhook bo'lsa o'chirib, getUpdates ishlashi uchun
     tg_api("deleteWebhook", {"drop_pending_updates": False})
 
     offset = 0
