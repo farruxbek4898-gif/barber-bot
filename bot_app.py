@@ -1,0 +1,497 @@
+from datetime import datetime, date, timedelta
+import os
+import sqlite3
+import threading
+import time as pytime
+import requests
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import FastAPI
+
+DB_PATH = "booking.db"
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9283460950:AAG3SZA9NdouploSMPHh5MMj62PGcFxSyLM")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "6254164431")
+PROVIDER_SLUG = "alisher-barber"
+
+USER_STATE: dict[str, dict] = {}
+app = FastAPI(title="Barber Bot Healthcheck")
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "bot": "Barberbek007_bot"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy"}
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS providers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                duration_min INTEGER NOT NULL DEFAULT 30,
+                work_start TEXT NOT NULL DEFAULT '09:00',
+                work_end TEXT NOT NULL DEFAULT '19:00'
+            );
+
+            CREATE TABLE IF NOT EXISTS bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                client_name TEXT NOT NULL,
+                client_phone TEXT NOT NULL,
+                client_chat_id TEXT,
+                booking_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reminded INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        exists = conn.execute(
+            "SELECT 1 FROM providers WHERE slug = ?", (PROVIDER_SLUG,)
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                """
+                INSERT INTO providers (slug, name, service_name, duration_min, work_start, work_end)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (PROVIDER_SLUG, "Alisher Barber", "Soch olish", 30, "09:00", "19:00"),
+            )
+
+
+def tg_api(method: str, payload: dict) -> dict:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    try:
+        r = requests.post(url, json=payload, timeout=15)
+        return r.json()
+    except Exception as e:
+        print("Telegram API xato:", e)
+        return {}
+
+
+def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    tg_api("sendMessage", payload)
+
+
+def main_menu_keyboard(is_admin: bool = False) -> dict:
+    rows = [[{"text": "✂️ Navbatga yozilish"}, {"text": "📋 Navbatlarim"}]]
+    if is_admin:
+        rows.append([{"text": "📊 Bugungi navbatlar (Usta)"}])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+
+def get_free_slots(provider: sqlite3.Row, target_date: date) -> list[str]:
+    with get_conn() as conn:
+        booked = {
+            r["start_time"]
+            for r in conn.execute(
+                """
+                SELECT start_time FROM bookings
+                WHERE provider_id = ? AND booking_date = ? AND status != 'cancelled'
+                """,
+                (provider["id"], target_date.isoformat()),
+            ).fetchall()
+        }
+
+    start_dt = datetime.strptime(f"{target_date.isoformat()} {provider['work_start']}", "%Y-%m-%d %H:%M")
+    end_dt = datetime.strptime(f"{target_date.isoformat()} {provider['work_end']}", "%Y-%m-%d %H:%M")
+    step = timedelta(minutes=provider["duration_min"])
+    now = datetime.now()
+
+    slots: list[str] = []
+    cur = start_dt
+    while cur + step <= end_dt:
+        if target_date == date.today() and cur <= now:
+            cur += step
+            continue
+        hm = cur.strftime("%H:%M")
+        if hm not in booked:
+            slots.append(hm)
+        cur += step
+    return slots
+
+
+def date_buttons() -> dict:
+    today = date.today()
+    buttons, row = [], []
+    for i in range(7):
+        d = today + timedelta(days=i)
+        label = "Bugun" if i == 0 else ("Ertaga" if i == 1 else d.strftime("%d.%m"))
+        row.append({"text": f"{label} ({d.strftime('%d.%m')})", "callback_data": f"date:{d.isoformat()}"})
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    return {"inline_keyboard": buttons}
+
+
+def slot_buttons(slots: list[str]) -> dict:
+    buttons, row = [], []
+    for s in slots:
+        row.append({"text": s, "callback_data": f"slot:{s}"})
+        if len(row) == 4:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([{"text": "⬅️ Sanani o‘zgartirish", "callback_data": "back_date"}])
+    return {"inline_keyboard": buttons}
+
+
+def notify_admin_booking(booking_id: int, name: str, phone: str, b_date: str, time_range: str) -> None:
+    text = (
+        f"🆕 <b>Yangi navbat #{booking_id}</b>\n\n"
+        f"👤 Mijoz: <b>{name}</b>\n"
+        f"📞 Tel: <code>{phone}</code>\n"
+        f"📅 Sana: <b>{b_date}</b>\n"
+        f"⏰ Vaqt: <b>{time_range}</b>\n"
+        f"⏳ Holat: Kutilmoqda"
+    )
+    markup = {
+        "inline_keyboard": [[
+            {"text": "✅ Tasdiqlash", "callback_data": f"confirm:{booking_id}"},
+            {"text": "❌ Bekor qilish", "callback_data": f"cancel:{booking_id}"},
+        ]]
+    }
+    send_msg(ADMIN_CHAT_ID, text, markup)
+
+
+def send_client_bookings(chat_id: str) -> None:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.id, b.booking_date, b.start_time, b.end_time, b.status, p.name AS provider_name
+            FROM bookings b
+            JOIN providers p ON p.id = b.provider_id
+            WHERE b.client_chat_id = ?
+            ORDER BY b.booking_date DESC, b.start_time DESC
+            LIMIT 10
+            """,
+            (chat_id,),
+        ).fetchall()
+
+    if not rows:
+        send_msg(chat_id, "Sizda hali navbatlar yo‘q. <b>✂️ Navbatga yozilish</b> tugmasini bosing.")
+        return
+
+    st_map = {"pending": "⏳ Kutilmoqda", "confirmed": "✅ Tasdiqlangan", "cancelled": "❌ Bekor qilingan"}
+    lines = ["📋 <b>Sizning oxirgi navbatlaringiz:</b>\n"]
+    for r in rows:
+        lines.append(
+            f"• <b>#{r['id']}</b> — {r['provider_name']}\n"
+            f"  📅 {r['booking_date']} | ⏰ {r['start_time']}-{r['end_time']} | {st_map.get(r['status'], r['status'])}"
+        )
+    send_msg(chat_id, "\n".join(lines))
+
+
+def send_admin_today_bookings(chat_id: str) -> None:
+    today_str = date.today().isoformat()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, client_name, client_phone, start_time, end_time, status
+            FROM bookings
+            WHERE booking_date = ?
+            ORDER BY start_time ASC
+            """,
+            (today_str,),
+        ).fetchall()
+
+    if not rows:
+        send_msg(chat_id, f"📅 Bugun ({today_str}) uchun navbatlar yo‘q.")
+        return
+
+    st_map = {"pending": "⏳", "confirmed": "✅", "cancelled": "❌"}
+    lines = [f"📊 <b>Bugungi navbatlar ({today_str}):</b>\n"]
+    for r in rows:
+        lines.append(
+            f"{st_map.get(r['status'], '')} <b>#{r['id']}</b> {r['start_time']}-{r['end_time']} — "
+            f"<b>{r['client_name']}</b> (<code>{r['client_phone']}</code>)"
+        )
+    send_msg(chat_id, "\n".join(lines))
+
+
+def check_reminders() -> None:
+    now = datetime.now()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.id, b.client_name, b.client_chat_id, b.booking_date, b.start_time, p.name AS provider_name
+            FROM bookings b
+            JOIN providers p ON p.id = b.provider_id
+            WHERE b.status IN ('confirmed', 'pending') AND b.reminded = 0 AND b.client_chat_id IS NOT NULL
+            """
+        ).fetchall()
+
+        for r in rows:
+            visit_dt = datetime.strptime(f"{r['booking_date']} {r['start_time']}", "%Y-%m-%d %H:%M")
+            diff_min = (visit_dt - now).total_seconds() / 60
+            if 0 < diff_min <= 60:
+                send_msg(
+                    r["client_chat_id"],
+                    f"⏰ <b>Eslatma!</b>\n\n"
+                    f"Hurmatli <b>{r['client_name']}</b>, <b>{r['provider_name']}</b> ga "
+                    f"navbatingizga 1 soatdan kam vaqt qoldi!\n"
+                    f"📅 {r['booking_date']} soat <b>{r['start_time']}</b>",
+                )
+                conn.execute("UPDATE bookings SET reminded = 1 WHERE id = ?", (r["id"],))
+
+
+def handle_message(msg: dict) -> None:
+    if "text" not in msg:
+        return
+    chat_id = str(msg["chat"]["id"])
+    text = msg["text"].strip()
+    is_admin = chat_id == str(ADMIN_CHAT_ID)
+
+    with get_conn() as conn:
+        provider = conn.execute("SELECT * FROM providers WHERE slug = ?", (PROVIDER_SLUG,)).fetchone()
+
+    if text.startswith("/start") or text == "Bosh menyu":
+        USER_STATE.pop(chat_id, None)
+        send_msg(
+            chat_id,
+            f"Assalomu alaykum! <b>{provider['name']}</b> ({provider['service_name']}, {provider['duration_min']} daq) "
+            f"rasmiy navbat botiga xush kelibsiz.\n\nQuyidagi tugma orqali o‘zingizga qulay vaqtni tanlang:",
+            main_menu_keyboard(is_admin),
+        )
+        return
+
+    if text == "✂️ Navbatga yozilish":
+        USER_STATE[chat_id] = {"step": "choosing_date"}
+        send_msg(chat_id, "📅 <b>Sanani tanlang:</b>", date_buttons())
+        return
+
+    if text == "📋 Navbatlarim":
+        send_client_bookings(chat_id)
+        return
+
+    if text in ("📊 Bugungi navbatlar (Usta)", "/bookings") and is_admin:
+        send_admin_today_bookings(chat_id)
+        return
+
+    state = USER_STATE.get(chat_id)
+    if not state:
+        send_msg(chat_id, "Navbatga yozilish uchun <b>✂️ Navbatga yozilish</b> tugmasini bosing.", main_menu_keyboard(is_admin))
+        return
+
+    if state.get("step") == "waiting_name":
+        if len(text) < 2:
+            send_msg(chat_id, "Ismingizni kamida 2 ta harf bilan kiriting:")
+            return
+        state["name"] = text
+        state["step"] = "waiting_phone"
+        send_msg(chat_id, "📞 Telefon raqamingizni kiriting (masalan: <code>+998 90 123 45 67</code>):")
+        return
+
+    if state.get("step") == "waiting_phone":
+        if len(text) < 7:
+            send_msg(chat_id, "Telefon raqamni to‘g‘ri kiriting:")
+            return
+
+        b_date_str = state["date"]
+        start_hm = state["slot"]
+        client_name = state["name"]
+        client_phone = text
+
+        free_slots = get_free_slots(provider, date.fromisoformat(b_date_str))
+        if start_hm not in free_slots:
+            USER_STATE.pop(chat_id, None)
+            send_msg(chat_id, "😔 Afsuski, bu vaqt band bo‘lib qoldi. Qaytadan tanlang.", main_menu_keyboard(is_admin))
+            return
+
+        end_hm = (
+            datetime.strptime(f"{b_date_str} {start_hm}", "%Y-%m-%d %H:%M")
+            + timedelta(minutes=provider["duration_min"])
+        ).strftime("%H:%M")
+
+        with get_conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO bookings (
+                    provider_id, client_name, client_phone, client_chat_id,
+                    booking_date, start_time, end_time, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    provider["id"],
+                    client_name,
+                    client_phone,
+                    chat_id,
+                    b_date_str,
+                    start_hm,
+                    end_hm,
+                    datetime.utcnow().isoformat(),
+                ),
+            )
+            booking_id = cur.lastrowid
+
+        USER_STATE.pop(chat_id, None)
+        send_msg(
+            chat_id,
+            f"✅ <b>Arizangiz qabul qilindi (#{booking_id})!</b>\n\n"
+            f"👤 Ism: <b>{client_name}</b>\n"
+            f"📅 Sana: <b>{b_date_str}</b>\n"
+            f"⏰ Vaqt: <b>{start_hm}-{end_hm}</b>\n"
+            f"⏳ Holat: Usta tasdiqlashi kutilmoqda.",
+            main_menu_keyboard(is_admin),
+        )
+        notify_admin_booking(booking_id, client_name, client_phone, b_date_str, f"{start_hm}-{end_hm}")
+
+
+def handle_callback(cb: dict) -> None:
+    chat_id = str(cb["message"]["chat"]["id"])
+    data = cb.get("data", "")
+    cb_id = cb["id"]
+
+    with get_conn() as conn:
+        provider = conn.execute("SELECT * FROM providers WHERE slug = ?", (PROVIDER_SLUG,)).fetchone()
+
+    if data == "back_date":
+        USER_STATE[chat_id] = {"step": "choosing_date"}
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": "📅 <b>Sanani tanlang:</b>",
+                "parse_mode": "HTML",
+                "reply_markup": date_buttons(),
+            },
+        )
+        return
+
+    if data.startswith("date:"):
+        chosen_date = data.split(":", 1)[1]
+        slots = get_free_slots(provider, date.fromisoformat(chosen_date))
+        USER_STATE[chat_id] = {"step": "choosing_slot", "date": chosen_date}
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        if not slots:
+            tg_api(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": cb["message"]["message_id"],
+                    "text": f"😔 <b>{chosen_date}</b> sanasida bo‘sh vaqt qolmagan. Boshqa sana tanlang:",
+                    "parse_mode": "HTML",
+                    "reply_markup": date_buttons(),
+                },
+            )
+            return
+
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": f"📅 Sana: <b>{chosen_date}</b>\n⏰ <b>Bo‘sh vaqtni tanlang:</b>",
+                "parse_mode": "HTML",
+                "reply_markup": slot_buttons(slots),
+            },
+        )
+        return
+
+    if data.startswith("slot:"):
+        chosen_slot = data.split(":", 1)[1]
+        state = USER_STATE.get(chat_id)
+        if not state or "date" not in state:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Qaytadan boshlang"})
+            return
+        state["slot"] = chosen_slot
+        state["step"] = "waiting_name"
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Vaqt: {chosen_slot}"})
+        send_msg(chat_id, f"Tanlandi: <b>{state['date']}</b> soat <b>{chosen_slot}</b>.\n\n👤 Ismingizni kiriting:")
+        return
+
+    if data.startswith(("confirm:", "cancel:")) and chat_id == str(ADMIN_CHAT_ID):
+        action, booking_id_str = data.split(":", 1)
+        booking_id = int(booking_id_str)
+        new_status = "confirmed" if action == "confirm" else "cancelled"
+
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+            conn.execute("UPDATE bookings SET status = ? WHERE id = ?", (new_status, booking_id))
+
+        status_text = "✅ Tasdiqlandi" if action == "confirm" else "❌ Bekor qilindi"
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": status_text})
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": f"{cb['message']['text']}\n\n<b>Holat: {status_text}</b>",
+                "parse_mode": "HTML",
+            },
+        )
+
+        if row and row["client_chat_id"]:
+            if action == "confirm":
+                send_msg(
+                    row["client_chat_id"],
+                    f"🎉 <b>Navbatingiz tasdiqlandi!</b>\n\n"
+                    f"📅 Sana: <b>{row['booking_date']}</b>\n"
+                    f"⏰ Vaqt: <b>{row['start_time']}-{row['end_time']}</b>\n\nSizni kutib qolamiz!",
+                )
+            else:
+                send_msg(
+                    row["client_chat_id"],
+                    f"😔 <b>Afsuski, navbatingiz bekor qilindi.</b>\n\n"
+                    f"📅 Sana: {row['booking_date']} ({row['start_time']}-{row['end_time']})\n"
+                    f"<b>✂️ Navbatga yozilish</b> tugmasi orqali boshqa vaqt tanlang.",
+                )
+
+
+def polling_loop() -> None:
+    init_db()
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(check_reminders, "interval", minutes=1)
+    scheduler.start()
+
+    # Webhook bo'lsa o'chirib, getUpdates ishlashi uchun
+    tg_api("deleteWebhook", {"drop_pending_updates": False})
+
+    offset = 0
+    while True:
+        try:
+            res = requests.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 25},
+                timeout=30,
+            ).json()
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    handle_message(upd["message"])
+                elif "callback_query" in upd:
+                    handle_callback(upd["callback_query"])
+        except Exception as e:
+            print("Polling xato:", e)
+            pytime.sleep(3)
+
+
+@app.on_event("startup")
+def on_startup():
+    threading.Thread(target=polling_loop, daemon=True).start()
